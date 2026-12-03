@@ -2101,6 +2101,7 @@
         }
       }
       // ===== 9. 联机模块：本地预测输入，主机裁定局分与增幅 =====
+      const RELAY_URL = "wss://tank-battle-78id.onrender.com";
       class NetworkManager {
         constructor() {
           this.ws = null;
@@ -2111,7 +2112,6 @@
           this.lastPhase = "lobby";
           this.connected = false;
           this.remotes = [];
-          this.addr = "ws://localhost:8080";
         }
         send(packet) {
           if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(packet));
@@ -2129,18 +2129,16 @@
           this.close();
           let socket;
           try {
-            const url = new URL(this.addr);
-            if (!["ws:", "wss:"].includes(url.protocol)) throw Error();
-            socket = new WebSocket(url);
+            socket = new WebSocket(RELAY_URL);
             this.ws = socket;
           } catch {
-            return lobbyMessage("地址格式有误，请输入 ws:// 或 wss:// 地址。");
+            return lobbyMessage("无法连接联机服务，请稍后重试。");
           }
           const retry = action === "resume";
           let accepted = false;
           this.remote = emptyInput();
           this.remotes = [];
-          lobbyMessage("正在连接服务器…");
+          lobbyMessage("正在连接服务器…服务休眠后首次连接可能需要约一分钟。");
           socket.onopen = () =>
             this.send({ t: action, room, token: retry ? this.token : undefined });
           socket.onmessage = (e) => {
@@ -2205,7 +2203,7 @@
             this.ws = null;
             if (accepted || retry) this.lost("与服务器的连接已断开。");
             else
-              lobbyMessage("连接失败。联机需要启动本地 WebSocket 服务器，可使用配套的 server.js。");
+              lobbyMessage("连接失败。请检查网络，稍后再试。");
           };
         }
         lost(msg = "对手已断线") {
@@ -2406,7 +2404,7 @@
           ["同屏双人对战", "7 局 4 胜决战", "独立分屏操控"],
           ["WebSocket 联机", "实时同步对战", "跨网络连接"],
         ];
-        const tagline = ["易 / 中 / 难", "双人本地", "需要服务端"];
+        const tagline = ["易 / 中 / 难", "双人本地", "房间号联机"];
         $("#modes").innerHTML = names
           .map(
             (name, i) =>
@@ -2464,31 +2462,17 @@
         dlg(
           "ONLINE BATTLE",
           "联机对战",
-          `<label for="address">WebSocket 服务器地址</label><input id="address" spellcheck="false" value="ws://localhost:8080"><label for="room">房间号（加入时填写）</label><input id="room" maxlength="6" inputmode="numeric" autocomplete="off" placeholder="6 位房间号"><div class="actions">${btn("create", "创建房间", true)}${btn("join", "加入房间")}</div><div class="notice" id="lobbyMsg" role="status"></div><p class="hint">房主下载服务端，在文件所在目录运行 <code>node server.js</code>。同一局域网内，对手填写房主的局域网 IP 和端口 8080。</p><div class="actions">${btn("download", "下载 server.js")}${btn("menu", "返回主菜单")}</div>`,
+          `<label for="room">房间号（加入时填写）</label>
+           <input id="room" maxlength="6" inputmode="numeric" autocomplete="off" placeholder="房主分享的 6 位数字">
+           <div class="actions">${btn("create", "创建房间", true)}${btn("join", "加入房间")}</div>
+           <div class="notice" id="lobbyMsg" role="status"></div>
+           <p class="hint">房主创建房间，把房间号发给朋友。朋友输入房间号，点击「加入房间」。</p>
+           <div class="actions">${btn("menu", "返回主菜单")}</div>`,
         );
       }
       function lobbyMessage(text) {
         const el = $("#lobbyMsg");
         if (el) el.textContent = text;
-      }
-      function downloadServer() {
-        const walk = document.createTreeWalker(document, NodeFilter.SHOW_COMMENT);
-        let comment;
-        while ((comment = walk.nextNode())) {
-          const marker = "NODE_WEBSOCKET_SERVER";
-          if (comment.data.trimStart().startsWith(marker)) {
-            const text = comment.data
-                .slice(comment.data.indexOf(marker) + marker.length)
-                .trimStart(),
-              u = URL.createObjectURL(new Blob([text], { type: "text/javascript" })),
-              a = document.createElement("a");
-            a.href = u;
-            a.download = "server.js";
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(u), 3000);
-            break;
-          }
-        }
       }
       function waitRoom() {
         state = "waiting";
@@ -2662,12 +2646,10 @@
           return;
         }
         if (a.startsWith("pick")) return choose(+a[4], +a[5]);
-        if (a === "download") return downloadServer();
         if (a === "reconnect") return net.connect("resume", net.room);
         if (a === "create" || a === "join") {
           let room = $("#room").value.trim();
           if (a === "join" && !/^\d{6}$/.test(room)) return lobbyMessage("请输入 6 位数字房间号。");
-          net.addr = $("#address").value.trim();
           net.connect(a, room);
         }
       }
