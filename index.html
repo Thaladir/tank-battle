@@ -2125,6 +2125,8 @@
           this.remoteFire = false;
           this.poseFrames = [];
           this.playFrame = 0;
+          this.correctionX = 0;
+          this.correctionY = 0;
         }
         recordPoses(frame, poses) {
           if (!Number.isSafeInteger(frame) || !Array.isArray(poses) || poses.length !== 2 ||
@@ -2140,6 +2142,15 @@
           frames.push({ frame, poses });
         }
         advancePoses() {
+          // 碰撞校正只影响画面，按固定模拟步消化，避免网络包直接改变屏幕坐标。
+          const error = Math.hypot(this.correctionX, this.correctionY);
+          if (error > 0) {
+            const speed = 3 + 1.5 * world.tanks[this.role].p[3];
+            const step = Math.min(error, speed / 3, Math.max(0.25, error / 6));
+            const remaining = (error - step) / error;
+            this.correctionX *= remaining;
+            this.correctionY *= remaining;
+          }
           const frames = this.poseFrames;
           if (frames.length < 2) return;
           const latest = frames.at(-1).frame;
@@ -2149,6 +2160,9 @@
           while (frames.length > 1 && frames[1].frame <= this.playFrame) frames.shift();
         }
         displayPose(t) {
+          if (t.id === this.role) {
+            return { x: t.x + this.correctionX, y: t.y + this.correctionY, dir: t.dir };
+          }
           const [a, b] = this.poseFrames;
           if (!a) return t;
           const from = a.poses[t.id];
@@ -2306,6 +2320,9 @@
           if (!m.w || !["battle", "draft", "victory", "paused"].includes(m.phase)) return;
           const before = state,
             oldDraft = JSON.stringify(draft?.pick);
+          const continuingBattle = before === "battle" && m.phase === "battle" &&
+            this.epoch === (m.epoch ?? 0) && world?.seed === m.w.seed;
+          const previousPose = continuingBattle ? this.displayPose(world.tanks[this.role]) : null;
           world = m.w;
           world.tanks = world.tanks.map((t) => Object.assign(Object.create(Tank.prototype), t));
           world.bullets = world.bullets.map((b) =>
@@ -2319,6 +2336,11 @@
             this.pending = this.pending.filter(({ seq }) => seq > m.ack);
             // 快照里的蓝方只走到了 ack，从该位置补走其余输入，避免重复开火。
             for (const { i } of this.pending) world.tanks[1].move(i);
+          }
+          if (previousPose) {
+            const localTank = world.tanks[this.role];
+            this.correctionX = previousPose.x - localTank.x;
+            this.correctionY = previousPose.y - localTank.y;
           }
           draft = m.d;
           banner = m.b;
