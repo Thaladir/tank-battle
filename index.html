@@ -1609,8 +1609,12 @@
           this.vx = this.vy = 0;
         }
         update(input) {
-          this.vx = this.vy = 0;
           if (this.cool > 0) this.cool--;
+          this.move(input);
+          if (input.f) this.fire();
+        }
+        move(input) {
+          this.vx = this.vy = 0;
           const d = input.d;
           if (d >= 0) {
             this.dir = d;
@@ -1626,7 +1630,6 @@
               if (this.p[10] && this.travel >= 96 / this.p[10]) this.build();
             }
           }
-          if (input.f) this.fire();
         }
         build() {
           const i = cell(this.x - DX[this.dir] * 36, this.y - DY[this.dir] * 36),
@@ -2102,16 +2105,60 @@
       }
       // ===== 9. 联机模块：本地预测输入，主机裁定局分与增幅 =====
       const RELAY_URL = "wss://tank-battle-78id.onrender.com";
+      const MAX_PENDING_INPUTS = 180;
       class NetworkManager {
         constructor() {
           this.ws = null;
           this.role = 0;
           this.room = "";
           this.token = "";
-          this.remote = emptyInput();
           this.lastPhase = "lobby";
           this.connected = false;
+          this.resetInputs(0);
+        }
+        resetInputs(epoch) {
+          this.epoch = epoch;
+          this.seq = this.ack = 0;
+          this.pending = []; // 蓝方已预测、房主尚未确认的输入
+          this.inbox = []; // 房主每个模拟步执行一条蓝方输入
+          this.remote = emptyInput();
+          this.remoteFire = false;
           this.remotes = [];
+        }
+        receiveInput(m) {
+          if (state !== "battle") return;
+          if (this.role === 0 && m.seq !== undefined) {
+            const lastSeq = this.inbox.at(-1)?.seq ?? this.ack;
+            if (
+              m.epoch !== this.epoch ||
+              !Number.isSafeInteger(m.seq) ||
+              m.seq <= lastSeq ||
+              this.inbox.length >= MAX_PENDING_INPUTS
+            ) return;
+            this.inbox.push({ seq: m.seq, i: { d: m.i.d, f: m.i.f } });
+          } else {
+            this.remoteFire ||= m.i.f;
+            this.remote = m.i;
+          }
+        }
+        remoteInput() {
+          if (this.inbox.length) {
+            const { seq, i } = this.inbox.shift();
+            this.ack = seq;
+            return i;
+          }
+          const input = { d: this.remote.d, f: this.remote.f || this.remoteFire };
+          this.remoteFire = false;
+          return input;
+        }
+        localInput(i) {
+          if (this.role === 1 && this.epoch) {
+            if (this.pending.length >= MAX_PENDING_INPUTS) return emptyInput();
+            const seq = ++this.seq;
+            this.pending.push({ seq, i });
+            this.send({ t: "in", epoch: this.epoch, seq, i });
+          } else this.send({ t: "in", i });
+          return i;
         }
         send(packet) {
           if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(packet));
@@ -2136,8 +2183,6 @@
           }
           const retry = action === "resume";
           let accepted = false;
-          this.remote = emptyInput();
-          this.remotes = [];
           lobbyMessage("正在连接服务器…服务休眠后首次连接可能需要约一分钟。");
           socket.onopen = () =>
             this.send({ t: action, room, token: retry ? this.token : undefined });
@@ -2161,8 +2206,7 @@
               }
               if (m.t === "ready") {
                 this.connected = true;
-                this.remotes = [];
-                this.remote = emptyInput();
+                this.resetInputs(this.role === 0 ? this.epoch + 1 : 0);
                 if (this.role === 0) {
                   if (m.resume && world) {
                     state = this.lastPhase === "disconnected" ? "battle" : this.lastPhase;
@@ -2178,8 +2222,7 @@
               }
               if (!this.connected) return;
               if (m.t === "in" && validInput(m.i)) {
-                this.remoteFire ||= m.i.f;
-                this.remote = m.i;
+                this.receiveInput(m);
                 return;
               }
               if (m.t === "snap" && this.role === 1) {
@@ -2214,7 +2257,10 @@
         }
         snapshot() {
           if (this.role === 0 && this.connected && world)
-            this.send({ t: "snap", phase: state, w: world, d: draft, b: banner });
+            this.send({
+              t: "snap", phase: state, w: world, d: draft, b: banner,
+              epoch: this.epoch, ack: this.ack,
+            });
         }
         apply(m) {
           if (!m.w || !["battle", "draft", "victory", "paused"].includes(m.phase)) return;
@@ -2225,13 +2271,19 @@
           world.bullets = world.bullets.map((b) =>
             Object.assign(Object.create(Bullet.prototype), b),
           );
+          if (this.epoch !== (m.epoch ?? 0) || before !== m.phase)
+            this.resetInputs(m.epoch ?? 0);
+          if (m.phase === "battle" && this.epoch) {
+            this.pending = this.pending.filter(({ seq }) => seq > m.ack);
+            // 快照里的蓝方只走到了 ack，从该位置补走其余输入，避免重复开火。
+            for (const { i } of this.pending) world.tanks[1].move(i);
+          }
           draft = m.d;
           banner = m.b;
           state = m.phase;
           if (before !== state) {
             if (state === "draft") draftCursor = [0, 0];
             particles = [];
-            this.remotes = [];
             restoreUI();
           } else if (state === "draft" && oldDraft !== JSON.stringify(draft.pick)) showDraft();
           updateHUD();
@@ -2251,11 +2303,8 @@
         banner = Math.max(0, banner - 1);
         let inputs = [readPlayer(0), emptyInput()];
         if (mode === "online") {
-          const local = inputs[0];
-          inputs[net.role] = local;
-          inputs[1 - net.role] = { d: net.remote.d, f: net.remote.f || Boolean(net.remoteFire) };
-          net.remoteFire = false;
-          net.send({ t: "in", i: local });
+          inputs[net.role] = net.localInput(inputs[0]);
+          inputs[1 - net.role] = net.remoteInput();
         } else inputs[1] = mode === "solo" ? ai.update() : readPlayer(1);
         world.tanks.forEach((t, i) => t.update(inputs[i]));
         world.bullets = world.bullets.filter((b) => b.update());
@@ -2778,7 +2827,10 @@
         banner = 100;
         clearInput();
         restoreUI();
-        if (mode === "online") net.snapshot();
+        if (mode === "online") {
+          net.resetInputs(net.epoch + 1);
+          net.snapshot();
+        }
       }
       function finishRound() {
         let [a, b] = world.tanks;
@@ -2824,7 +2876,10 @@
         state = "battle";
         clearInput();
         hideDlg();
-        if (mode === "online") net.snapshot();
+        if (mode === "online") {
+          net.resetInputs(net.epoch + 1);
+          net.snapshot();
+        }
       }
       function fitViewport() {
         let view = $("#viewport"),
