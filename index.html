@@ -1387,6 +1387,7 @@
         s.start();
       }
       function sound(id) {
+        if (net?.replayingShots) return;
         if (id === "shot") {
           tone(680, 160, 0.08, "sine");
           noise(0.08, 0.065);
@@ -1675,6 +1676,7 @@
       }
       // ===== 6. 子弹类：子步进防止高速子弹穿过薄碰撞区 =====
       function spark(x, y, c, n) {
+        if (net?.replayingShots) return;
         for (let i = 0; i < n; i++)
           particles.push({
             x,
@@ -2125,6 +2127,8 @@
           this.remoteFire = false;
           this.poseFrames = [];
           this.playFrame = 0;
+          this.probeAt = null;
+          this.rttMs = null;
           this.correctionX = 0;
           this.correctionY = 0;
         }
@@ -2271,6 +2275,14 @@
                 return;
               }
               if (!this.connected) return;
+              if (m.t === "in" && Number.isFinite(m.ping)) {
+                this.send({ t: "in", pong: m.ping });
+                return;
+              }
+              if (m.t === "in" && Number.isFinite(m.pong) && m.pong === this.probeAt) {
+                this.rttMs = Math.round(performance.now() - this.probeAt);
+                return;
+              }
               if (m.t === "in" && validInput(m.i)) {
                 this.receiveInput(m);
                 if (this.role === 1 && state === "battle" && m.epoch === this.epoch && m.poses)
@@ -2334,8 +2346,17 @@
             if (m.poseStream)
               this.recordPoses(world.frame, world.tanks.map(({ x, y, dir }) => ({ x, y, dir })));
             this.pending = this.pending.filter(({ seq }) => seq > m.ack);
-            // 快照里的蓝方只走到了 ack，从该位置补走其余输入，避免重复开火。
-            for (const { i } of this.pending) world.tanks[1].move(i);
+            // 从同一张快照重算本地开火、冷却和弹道，包括已确认但仍在飞的蓝方子弹。
+            // 对手的输入没有对应的预测序号，保留快照里对手的子弹状态。
+            this.replayingShots = true;
+            try {
+              for (const { i } of this.pending) {
+                world.tanks[this.role].update(i);
+                world.bullets = world.bullets.filter(b => b.owner !== this.role || b.update());
+              }
+            } finally {
+              this.replayingShots = false;
+            }
           }
           if (previousPose) {
             const localTank = world.tanks[this.role];
@@ -2367,6 +2388,11 @@
         banner = Math.max(0, banner - 1);
         let inputs = [readPlayer(0), emptyInput()];
         if (mode === "online") {
+          const now = performance.now();
+          if (net.probeAt === null || now - net.probeAt >= 3000) {
+            net.probeAt = now;
+            net.send({ t: "in", ping: now });
+          }
           inputs[net.role] = net.localInput(inputs[0]);
           inputs[1 - net.role] = net.remoteInput();
         } else inputs[1] = mode === "solo" ? ai.update() : readPlayer(1);
@@ -2659,7 +2685,8 @@
           (_, i) => `<i style="background:${colors[world.history[i]] || "transparent"}"></i>`,
         ).join("");
         $("#fps").textContent =
-          `${fps} FPS · ${["单人挑战", "本地双人", "联机对战"][["solo", "local", "online"].indexOf(mode)]}`;
+          `${fps} FPS · ${["单人挑战", "本地双人", "联机对战"][["solo", "local", "online"].indexOf(mode)]}` +
+          (mode === "online" && net.rttMs !== null ? ` · 往返 ${net.rttMs} ms` : "");
       }
       // 光标属于本地输入设备，主机快照只同步已确认的卡片。
       let draftCursor = [0, 0];
