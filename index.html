@@ -2123,7 +2123,43 @@
           this.inbox = []; // 房主每个模拟步执行一条蓝方输入
           this.remote = emptyInput();
           this.remoteFire = false;
-          this.remotes = [];
+          this.poseFrames = [];
+          this.playFrame = 0;
+        }
+        recordPoses(frame, poses) {
+          if (!Number.isSafeInteger(frame) || !Array.isArray(poses) || poses.length !== 2 ||
+              !poses.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y) &&
+                Number.isInteger(p.dir) && p.dir >= 0 && p.dir < 4)) return;
+          const frames = this.poseFrames;
+          if (frames.length && frame <= frames.at(-1).frame) return;
+          // 标签页恢复时从当前轨迹开始，不播放后台积压的几秒钟画面。
+          if (!frames.length || frame - this.playFrame > MAX_PENDING_INPUTS) {
+            frames.length = 0;
+            this.playFrame = frame;
+          }
+          frames.push({ frame, poses });
+        }
+        advancePoses() {
+          const frames = this.poseFrames;
+          if (frames.length < 2) return;
+          const latest = frames.at(-1).frame;
+          // 留两帧吸收网络抖动。网络停顿时等在最后的确认位置。
+          const gap = latest - this.playFrame;
+          this.playFrame += Math.min(gap, gap > 4 ? 1.2 : gap < 2 ? 0.8 : 1);
+          while (frames.length > 1 && frames[1].frame <= this.playFrame) frames.shift();
+        }
+        displayPose(t) {
+          const [a, b] = this.poseFrames;
+          if (!a) return t;
+          const from = a.poses[t.id];
+          if (!b) return from;
+          const to = b.poses[t.id];
+          const fraction = (this.playFrame - a.frame) / (b.frame - a.frame);
+          return {
+            x: from.x + (to.x - from.x) * fraction,
+            y: from.y + (to.y - from.y) * fraction,
+            dir: fraction < 0.5 ? from.dir : to.dir,
+          };
         }
         receiveInput(m) {
           if (state !== "battle") return;
@@ -2157,7 +2193,7 @@
             const seq = ++this.seq;
             this.pending.push({ seq, i });
             this.send({ t: "in", epoch: this.epoch, seq, i });
-          } else this.send({ t: "in", i });
+          } else if (this.role === 1) this.send({ t: "in", i });
           return i;
         }
         send(packet) {
@@ -2223,6 +2259,10 @@
               if (!this.connected) return;
               if (m.t === "in" && validInput(m.i)) {
                 this.receiveInput(m);
+                if (this.role === 1 && state === "battle" && m.epoch === this.epoch && m.poses)
+                  this.recordPoses(m.frame, m.poses);
+                // 后台标签页的绘制可能暂停，仍按同一个时钟推进房主的模拟。
+                if (this.role === 0 && document.hidden) advanceSimulation(performance.now());
                 return;
               }
               if (m.t === "snap" && this.role === 1) {
@@ -2259,7 +2299,7 @@
           if (this.role === 0 && this.connected && world)
             this.send({
               t: "snap", phase: state, w: world, d: draft, b: banner,
-              epoch: this.epoch, ack: this.ack,
+              epoch: this.epoch, ack: this.ack, poseStream: true,
             });
         }
         apply(m) {
@@ -2274,6 +2314,8 @@
           if (this.epoch !== (m.epoch ?? 0) || before !== m.phase)
             this.resetInputs(m.epoch ?? 0);
           if (m.phase === "battle" && this.epoch) {
+            if (m.poseStream)
+              this.recordPoses(world.frame, world.tanks.map(({ x, y, dir }) => ({ x, y, dir })));
             this.pending = this.pending.filter(({ seq }) => seq > m.ack);
             // 快照里的蓝方只走到了 ack，从该位置补走其余输入，避免重复开火。
             for (const { i } of this.pending) world.tanks[1].move(i);
@@ -2314,9 +2356,12 @@
           return --p.life > 0;
         });
         if (mode === "online") {
-          let opp = world.tanks[1 - net.role];
-          net.remotes.push({ x: opp.x, y: opp.y, dir: opp.dir });
-          if (net.remotes.length > 3) net.remotes.shift();
+          if (net.role === 0) {
+            net.send({
+              t: "in", i: inputs[0], epoch: net.epoch, frame: world.frame,
+              poses: world.tanks.map(({ x, y, dir }) => ({ x, y, dir })),
+            });
+          } else net.advancePoses();
         }
         if (world.tanks.some((t) => t.hp <= 0) && (mode !== "online" || net.role === 0))
           finishRound();
@@ -2327,8 +2372,9 @@
         lastFps = 0,
         frames = 0,
         lastCover = -500;
-      function loop(time) {
-        let delta = prevTime ? Math.min(time - prevTime, 100) : STEP;
+      function advanceSimulation(time) {
+        if (time <= prevTime) return;
+        const delta = prevTime ? Math.min(time - prevTime, 100) : STEP;
         prevTime = time;
         acc += delta;
         while (acc >= STEP) {
@@ -2336,6 +2382,9 @@
           if (mode === "online" && net?.connected && ++ticks % 30 === 0) net.snapshot();
           acc -= STEP;
         }
+      }
+      function loop(time) {
+        advanceSimulation(time);
         frames++;
         if (time - lastFps >= 1000) {
           fps = Math.round((frames * 1000) / (time - lastFps));
@@ -2395,8 +2444,7 @@
             sparkWreck(t);
             continue;
           }
-          let pose = t;
-          if (mode === "online" && t.id !== net.role && net.remotes.length) pose = net.remotes[0];
+          const pose = mode === "online" && net.role === 1 ? net.displayPose(t) : t;
           tankSprite(ctx, pose, mode === "solo" && t.id ? "#909687" : colors[t.id]);
           if (t.shield || t.armor) {
             ctx.strokeStyle = "#9bdbeda8";
@@ -2779,6 +2827,13 @@
           items[
             (items.indexOf(document.activeElement) + inc + items.length) % items.length
           ]?.focus();
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && mode === "online" && net?.role === 1 && net.poseFrames.length) {
+          const newest = net.poseFrames.at(-1);
+          net.poseFrames = [newest];
+          net.playFrame = newest.frame;
         }
       });
       window.addEventListener("keyup", (e) => held.delete(e.code));
