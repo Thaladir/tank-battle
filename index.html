@@ -2106,8 +2106,111 @@
         }
       }
       // ===== 9. 联机模块：本地预测输入，主机裁定局分与增幅 =====
-      const RELAY_URL = "wss://tank-battle-78id.onrender.com";
+      // 房间服务提供的页面连接当前主机，静态页面使用公共中继。
+      const roomServerPage = document.querySelector('meta[name="tank-room-server"]') !== null;
+      const RELAY_URL = roomServerPage
+        ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}`
+        : "wss://tank-battle-78id.onrender.com";
+      const routeLabel = roomServerPage ? `房间服务 ${location.host}` : "公网中继";
       const MAX_PENDING_INPUTS = 180;
+      // 房间号和协商走同一个中继。可靠有序的数据通道就绪后接管对战消息。
+      class RoomLink {
+        constructor(socket, role, deliver) {
+          this.socket = socket;
+          this.role = role;
+          this.deliver = deliver;
+          this.sent = 0;
+          this.received = 0;
+          this.waiting = new Map();
+          this.unacked = new Map();
+        }
+        get direct() { return this.channel?.readyState === 'open'; }
+        signal(message) {
+          if (this.socket.readyState === WebSocket.OPEN)
+            this.socket.send(JSON.stringify({ t: 'in', rtc: message }));
+        }
+        async negotiate(description) {
+          if (this.stopped || !window.RTCPeerConnection) return;
+          try {
+            if (!this.pc) {
+              const pc = this.pc = new RTCPeerConnection({ iceServers: [] });
+              pc.onicecandidate = ({ candidate }) => {
+                if (!candidate && this.pc === pc && pc.localDescription)
+                  this.signal(pc.localDescription.toJSON());
+              };
+              pc.onconnectionstatechange = () => {
+                if (pc.connectionState === 'failed') this.fallback();
+              };
+              pc.ondatachannel = e => this.bind(e.channel);
+              if (!this.role) this.bind(pc.createDataChannel('battle'));
+            }
+            const pc = this.pc;
+            if (description) await pc.setRemoteDescription(description);
+            if (!description || description.type === 'offer') {
+              const local = this.role ? await pc.createAnswer() : await pc.createOffer();
+              if (this.pc === pc) await pc.setLocalDescription(local);
+            }
+          } catch { this.fallback(); }
+        }
+        bind(channel) {
+          this.channel = channel;
+          channel.onopen = () => this.onOpen?.();
+          channel.onmessage = e => {
+            try {
+              const packet = JSON.parse(e.data);
+              if (packet.receipt !== undefined) {
+                for (const n of this.unacked.keys()) {
+                  if (n > packet.receipt) break;
+                  this.unacked.delete(n);
+                }
+              } else {
+                this.accept(packet);
+                if (packet.order % 8 === 0 && this.direct)
+                  channel.send(JSON.stringify({ receipt: this.received }));
+              }
+            } catch { this.fallback(); }
+          };
+          channel.onclose = channel.onerror = () => this.fallback();
+        }
+        send(packet) {
+          const order = ++this.sent;
+          const text = JSON.stringify({ ...packet, order });
+          if (this.direct && this.unacked.size < 180) {
+            this.unacked.set(order, text);
+            try { this.channel.send(text); return; }
+            catch { this.fallback(); return; }
+          }
+          if (this.direct) this.fallback();
+          this.socket.send(text);
+        }
+        accept(packet) {
+          // 新旧线路可能前后到达。按序交付，丢弃回退重发的重复消息。
+          if (packet.order === undefined) { this.deliver(packet); return; }
+          if (!Number.isSafeInteger(packet.order) || packet.order <= this.received) return;
+          this.waiting.set(packet.order, packet);
+          while (this.waiting.has(this.received + 1)) {
+            const next = this.waiting.get(++this.received);
+            this.waiting.delete(this.received);
+            this.deliver(next);
+          }
+        }
+        fallback(notify = true) {
+          if (this.stopped) return;
+          this.close();
+          if (notify) this.signal({ relay: true });
+          if (this.socket.readyState === WebSocket.OPEN)
+            for (const text of this.unacked.values()) this.socket.send(text);
+          this.unacked.clear();
+        }
+        close() {
+          this.stopped = true;
+          if (this.channel) {
+            this.channel.onopen = this.channel.onclose = this.channel.onerror = this.channel.onmessage = null;
+          }
+          this.pc?.close();
+          this.pc = this.channel = null;
+        }
+      }
       class NetworkManager {
         constructor() {
           this.ws = null;
@@ -2215,9 +2318,13 @@
           return i;
         }
         send(packet) {
-          if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(packet));
+          if (this.ws?.readyState !== WebSocket.OPEN) return;
+          if (this.link) this.link.send(packet);
+          else this.ws.send(JSON.stringify(packet));
         }
         close() {
+          this.link?.close();
+          this.link = null;
           const socket = this.ws;
           this.ws = null;
           this.connected = false;
@@ -2237,7 +2344,7 @@
           }
           const retry = action === "resume";
           let accepted = false;
-          lobbyMessage("正在连接服务器…服务休眠后首次连接可能需要约一分钟。");
+          lobbyMessage(`正在连接${routeLabel}…`);
           socket.onopen = () =>
             this.send({ t: action, room, token: retry ? this.token : undefined });
           socket.onmessage = (e) => {
@@ -2260,13 +2367,25 @@
               }
               if (m.t === "ready") {
                 this.connected = true;
+                this.link?.close();
+                this.link = new RoomLink(socket, this.role, packet => this.gamePacket(packet));
                 this.resetInputs(this.role === 0 ? this.epoch + 1 : 0);
                 if (this.role === 0) {
-                  if (m.resume && world) {
-                    state = this.lastPhase === "disconnected" ? "battle" : this.lastPhase;
-                    restoreUI();
-                    this.snapshot();
-                  } else startMatch("online");
+                  const link = this.link;
+                  let started = false;
+                  const start = () => {
+                    if (started || this.link !== link || !this.connected) return;
+                    started = true;
+                    if (m.resume && world) {
+                      state = this.lastPhase === "disconnected" ? "battle" : this.lastPhase;
+                      restoreUI();
+                      this.snapshot();
+                    } else startMatch("online");
+                  };
+                  link.onOpen = start;
+                  link.negotiate();
+                  // 给直连短暂的建连时间，避免开局就积压一轮公网输入。
+                  setTimeout(start, 3500);
                 }
                 return;
               }
@@ -2275,32 +2394,11 @@
                 return;
               }
               if (!this.connected) return;
-              if (m.t === "in" && Number.isFinite(m.ping)) {
-                this.send({ t: "in", pong: m.ping });
-                return;
-              }
-              if (m.t === "in" && Number.isFinite(m.pong) && m.pong === this.probeAt) {
-                this.rttMs = Math.round(performance.now() - this.probeAt);
-                return;
-              }
-              if (m.t === "in" && validInput(m.i)) {
-                this.receiveInput(m);
-                if (this.role === 1 && state === "battle" && m.epoch === this.epoch && m.poses)
-                  this.recordPoses(m.frame, m.poses);
-                // 后台标签页的绘制可能暂停，仍按同一个时钟推进房主的模拟。
-                if (this.role === 0 && document.hidden) advanceSimulation(performance.now());
-                return;
-              }
-              if (m.t === "snap" && this.role === 1) {
-                this.apply(m);
-                return;
-              }
-              if (this.role === 0) {
-                if (m.t === "choice") choose(1, m.n, true);
-                if (m.t === "pause" && state === "battle") pauseGame(true);
-                if (m.t === "resumeGame" && state === "paused") resumeGame(true);
-                if (m.t === "again" && state === "victory") startMatch("online");
-              }
+              if (m.t === "in" && m.rtc) {
+                if (m.rtc.relay) this.link.fallback(false);
+                else if (m.rtc.type === (this.role ? 'offer' : 'answer') && typeof m.rtc.sdp === 'string')
+                  this.link.negotiate(m.rtc);
+              } else this.link.accept(m);
             } catch {
               this.close();
               this.lost("同步中断，请重新连接房间。");
@@ -2315,9 +2413,39 @@
               lobbyMessage("连接失败。请检查网络，稍后再试。");
           };
         }
+        gamePacket(m) {
+          if (m.t === "in" && Number.isFinite(m.ping)) {
+            this.send({ t: "in", pong: m.ping });
+            return;
+          }
+          if (m.t === "in" && Number.isFinite(m.pong) && m.pong === this.probeAt) {
+            this.rttMs = Math.round(performance.now() - this.probeAt);
+            return;
+          }
+          if (m.t === "in" && validInput(m.i)) {
+            this.receiveInput(m);
+            if (this.role === 1 && state === "battle" && m.epoch === this.epoch && m.poses)
+              this.recordPoses(m.frame, m.poses);
+            // 后台标签页的绘制可能暂停，仍按同一个时钟推进房主的模拟。
+            if (this.role === 0 && document.hidden) advanceSimulation(performance.now());
+            return;
+          }
+          if (m.t === "snap" && this.role === 1) {
+            this.apply(m);
+            return;
+          }
+          if (this.role === 0) {
+            if (m.t === "choice") choose(1, m.n, true);
+            if (m.t === "pause" && state === "battle") pauseGame(true);
+            if (m.t === "resumeGame" && state === "paused") resumeGame(true);
+            if (m.t === "again" && state === "victory") startMatch("online");
+          }
+        }
         lost(msg = "对手已断线") {
           if (["battle", "draft", "victory", "paused"].includes(state)) this.lastPhase = state;
           this.connected = false;
+          this.link?.close();
+          this.link = null;
           this.remote = emptyInput();
           disconnectScreen(msg);
         }
@@ -2611,9 +2739,10 @@
            <input id="room" maxlength="6" inputmode="numeric" autocomplete="off" placeholder="房主分享的 6 位数字">
            <div class="actions">${btn("create", "创建房间", true)}${btn("join", "加入房间")}</div>
            <div class="notice" id="lobbyMsg" role="status"></div>
-           <p class="hint">房主创建房间，把房间号发给朋友。朋友输入房间号，点击「加入房间」。</p>
+           <p class="hint" id="roomRoute"></p>
            <div class="actions">${btn("menu", "返回主菜单")}</div>`,
         );
+        $("#roomRoute").textContent = "把六位房间号发给朋友，双方加入后自动尝试直连。";
       }
       function lobbyMessage(text) {
         const el = $("#lobbyMsg");
@@ -2686,6 +2815,7 @@
         ).join("");
         $("#fps").textContent =
           `${fps} FPS · ${["单人挑战", "本地双人", "联机对战"][["solo", "local", "online"].indexOf(mode)]}` +
+          (mode === "online" ? ` · ${net.link?.direct ? "直连" : "中继"}` : "") +
           (mode === "online" && net.rttMs !== null ? ` · 往返 ${net.rttMs} ms` : "");
       }
       // 光标属于本地输入设备，主机快照只同步已确认的卡片。
